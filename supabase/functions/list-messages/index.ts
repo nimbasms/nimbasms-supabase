@@ -9,6 +9,7 @@
 //   - search (free-text filter)
 //   - status (e.g. `sent`, `received`, `failure`, `no_credit`, `not_available`)
 
+import { requireAccess } from "../_shared/auth.ts";
 import { handlePreflight, jsonResponse } from "../_shared/cors.ts";
 import { NimbaSMSClient, NimbaSMSError } from "../_shared/nimba-client.ts";
 
@@ -19,6 +20,9 @@ Deno.serve(async (req) => {
   if (req.method !== "GET") {
     return jsonResponse({ error: "Method not allowed" }, { status: 405 });
   }
+
+  const caller = await requireAccess(req);
+  if (caller instanceof Response) return caller;
 
   const url = new URL(req.url);
   const limit = parseIntOr(url.searchParams.get("limit"), 100);

@@ -30,6 +30,9 @@ enable_confirmations = false
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Edge Functions
+#
+# `verify_jwt = true` also accepts the public anon key. The functions below
+# check the caller themselves (see functions/_shared/auth.ts).
 # ─────────────────────────────────────────────────────────────────────────────
 
 [functions.send-sms]
@@ -50,13 +53,9 @@ verify_jwt = true
 [functions.create-contact]
 verify_jwt = true
 
-[functions.verify-otp]
-# Public — anyone with the OTP code can verify (custom OTP flow)
-verify_jwt = false
-
 [functions.send-otp]
-# Public — unauthenticated sign-up flows trigger OTP delivery. Nimba enforces
-# per-account rate limits server-side.
+# Public — unauthenticated sign-up flows trigger OTP delivery. Rate limited per
+# phone, per IP and per project (see register_otp_request).
 verify_jwt = false
 
 [functions.confirm-otp]
@@ -64,7 +63,7 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.sms-webhook]
-# Public — Nimba SMS posts delivery reports here; auth is done via shared secret
+# Public — Nimba SMS posts delivery reports here; authenticated by signature
 verify_jwt = false
 
 [storage]

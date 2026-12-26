@@ -10,48 +10,41 @@
 // recipient in a batch send), we update the row matching BOTH `message_id`
 // AND `contact`.
 //
-// Nimba does not document a built-in signature header, so we authenticate
-// inbound requests with a shared secret you configure on both ends:
-//
-//   - Set `NIMBA_WEBHOOK_SECRET` in this function's environment.
-//   - Configure your Nimba dashboard to call this URL with either:
-//       * the header `x-nimba-signature: <secret>`  (preferred), or
-//       * the query parameter `?secret=<secret>`    (fallback).
+// Requests are authenticated with `NIMBA_WEBHOOK_SECRET`, the webhook secret of
+// your Nimba SMS account: see `_shared/webhook-signature.ts`. Without it, every
+// request is refused.
 //
 // `verify_jwt` is disabled for this function (see supabase/config.toml).
 
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.46.1";
+import { createClient } from "npm:@supabase/supabase-js@2.46.1";
 import { handlePreflight, jsonResponse } from "../_shared/cors.ts";
 import { formatGuineanNumber } from "../_shared/nimba-client.ts";
+import { isAuthenticWebhook } from "../_shared/webhook-signature.ts";
 import type { NimbaWebhookPayload, SmsLogStatus } from "../_shared/types.ts";
 
 Deno.serve(async (req) => {
   const preflight = handlePreflight(req);
   if (preflight) return preflight;
 
+  // Nimba SMS checks that the URL answers before saving it.
+  if (req.method === "GET") return jsonResponse({ ok: true });
   if (req.method !== "POST") {
     return jsonResponse({ error: "Method not allowed" }, { status: 405 });
   }
 
-  // ── Authenticate the webhook ────────────────────────────────────────────
-  const expected = Deno.env.get("NIMBA_WEBHOOK_SECRET");
-  if (expected) {
-    const headerSecret = req.headers.get("x-nimba-signature") ?? "";
-    const url = new URL(req.url);
-    const querySecret = url.searchParams.get("secret") ?? "";
-    const provided = headerSecret || querySecret;
-    if (!timingSafeEqual(provided, expected)) {
-      return jsonResponse({ error: "Unauthorized" }, { status: 401 });
-    }
-  } else {
-    console.warn(
-      "NIMBA_WEBHOOK_SECRET is not set — inbound webhook requests are unauthenticated.",
-    );
+  const secret = Deno.env.get("NIMBA_WEBHOOK_SECRET");
+  if (!secret) {
+    console.error("NIMBA_WEBHOOK_SECRET is not set: request refused.");
+    return jsonResponse({ error: "Server misconfigured" }, { status: 500 });
+  }
+  const rawBody = await req.text();
+  if (!(await isAuthenticWebhook(req, rawBody, secret))) {
+    return jsonResponse({ error: "Unauthorized" }, { status: 401 });
   }
 
   let payload: NimbaWebhookPayload;
   try {
-    payload = await req.json();
+    payload = JSON.parse(rawBody);
   } catch {
     return jsonResponse({ error: "Invalid JSON body" }, { status: 400 });
   }
@@ -113,13 +106,3 @@ Deno.serve(async (req) => {
 
   return jsonResponse({ ok: true, updated: count ?? 0 });
 });
-
-// Constant-time string comparison to avoid timing attacks on the shared secret.
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
-}

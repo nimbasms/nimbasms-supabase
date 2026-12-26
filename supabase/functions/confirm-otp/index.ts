@@ -11,7 +11,7 @@
 //   }
 //
 // Response — 200:
-//   { "approved": true,  "status": "approved" }   // code correct
+//   { "approved": true,  "status": "approved", "phone": "224…" }   // code correct
 //   { "approved": false, "status": "received" }   // wrong code (still has attempts)
 //
 // Errors:
@@ -23,11 +23,9 @@
 // users completing sign-up can call it. Nimba enforces per-verification
 // rate limits and attempt caps on the server side.
 
+import { createClient } from "npm:@supabase/supabase-js@2.46.1";
 import { handlePreflight, jsonResponse } from "../_shared/cors.ts";
-import {
-  NimbaSMSClient,
-  NimbaSMSError,
-} from "../_shared/nimba-client.ts";
+import { NimbaSMSClient, NimbaSMSError } from "../_shared/nimba-client.ts";
 
 interface ConfirmOtpBody {
   verification_id?: string;
@@ -84,16 +82,31 @@ Deno.serve(async (req) => {
       verificationId,
       code: codeNum,
     });
-    return jsonResponse({
-      approved: result.status === "approved",
-      status: result.status,
-    });
+    const approved = result.status === "approved";
+    const phone = approved ? await verifiedPhone(verificationId) : undefined;
+    if (approved && !phone) {
+      return jsonResponse({ error: "Unknown verification" }, { status: 404 });
+    }
+    return jsonResponse({ approved, status: result.status, phone });
   } catch (err) {
     const e = err as NimbaSMSError;
     const status = e.status && e.status >= 400 ? e.status : 502;
     return jsonResponse(
-      { error: e.message, code: e.code ?? "confirm_otp_failed", body: e.body },
+      { error: e.message, code: e.code ?? "confirm_otp_failed" },
       { status },
     );
   }
 });
+
+// The phone always comes from the request recorded by `send-otp`, never from
+// the caller. Mint sessions here, not in a function that trusts the browser.
+async function verifiedPhone(verificationId: string): Promise<string | null> {
+  const supabase = createClient(
+    Deno.env.get("SUPABASE_URL") ?? "",
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+    { auth: { persistSession: false } },
+  );
+  const { data } = await supabase.from("otp_requests").select("phone")
+    .eq("verification_id", verificationId).maybeSingle();
+  return data?.phone ?? null;
+}

@@ -59,7 +59,6 @@
       // ── Configure ────────────────────────────────────────────────────────
       const SUPABASE_URL = "https://YOUR-PROJECT-REF.supabase.co";
       const SUPABASE_ANON_KEY = "YOUR_ANON_KEY";
-      const OTP_TTL_SECONDS = 5 * 60;
 
       const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
@@ -74,37 +73,9 @@
       const msgPhone  = $("msg-phone");
       const msgCode   = $("msg-code");
 
-      let currentPhone = "";
+      let verificationId = "";
 
       // ── Helpers ──────────────────────────────────────────────────────────
-      function formatGuineanNumber(raw) {
-        if (!raw) return "";
-        const digits = String(raw).replace(/[^\d]/g, "");
-        if (!digits) return "";
-        // Local format (no country code) → assume Guinea (224).
-        if ((digits.length === 8 || digits.length === 9) && !digits.startsWith("224")) {
-          return `224${digits}`;
-        }
-        return digits;
-      }
-
-      async function sha256Hex(input) {
-        const buf = await crypto.subtle.digest(
-          "SHA-256",
-          new TextEncoder().encode(input),
-        );
-        return [...new Uint8Array(buf)]
-          .map((b) => b.toString(16).padStart(2, "0"))
-          .join("");
-      }
-
-      function generateCode() {
-        // 6-digit numeric code, zero-padded.
-        const buf = new Uint32Array(1);
-        crypto.getRandomValues(buf);
-        return String(buf[0] % 1_000_000).padStart(6, "0");
-      }
-
       function status(el, msg, kind) {
         el.textContent = msg;
         el.className = `msg ${kind ?? ""}`;
@@ -112,7 +83,7 @@
 
       // ── Step 1: send code ────────────────────────────────────────────────
       btnSend.addEventListener("click", async () => {
-        const phone = formatGuineanNumber(phoneInput.value);
+        const phone = phoneInput.value.trim();
         if (!phone) {
           status(msgPhone, "Please enter a valid phone number.", "err");
           return;
@@ -120,22 +91,12 @@
         btnSend.disabled = true;
         status(msgPhone, "Sending code…");
         try {
-          const code = generateCode();
-          const codeHash = await sha256Hex(`${phone}:${code}`);
-          const expiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000)
-            .toISOString();
-
-          const { error: insertError } = await supabase
-            .from("otp_codes")
-            .insert({ phone, code_hash: codeHash, expires_at: expiresAt });
-          if (insertError) throw insertError;
-
-          const { error: sendError } = await supabase.functions.invoke("send-sms", {
-            body: { to: [phone], message: `Your verification code: ${code}` },
+          const { data, error } = await supabase.functions.invoke("send-otp", {
+            body: { to: phone },
           });
-          if (sendError) throw sendError;
+          if (error) throw error;
 
-          currentPhone = phone;
+          verificationId = data.verification_id;
           stepPhone.classList.add("hidden");
           stepCode.classList.remove("hidden");
           status(msgCode, `Code sent to ${phone}.`, "ok");
@@ -157,12 +118,13 @@
         btnVerify.disabled = true;
         status(msgCode, "Verifying…");
         try {
-          const { data, error } = await supabase.functions.invoke("verify-otp", {
-            body: { phone: currentPhone, code },
+          const { data, error } = await supabase.functions.invoke("confirm-otp", {
+            body: { verification_id: verificationId, code },
           });
           if (error) throw error;
+          if (!data.approved) throw new Error("Invalid or expired code.");
           status(msgCode, `Verified! (${data.phone})`, "ok");
-          // → at this point, complete sign-in / link the phone to a user.
+          // Display only: open the session on the server, inside `confirm-otp`.
         } catch (err) {
           console.error(err);
           status(msgCode, err.message ?? "Invalid or expired code.", "err");

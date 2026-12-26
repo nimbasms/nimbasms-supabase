@@ -14,14 +14,15 @@ Database triggers, and your front-end.
 
 ## Features
 
-- 🚀 **Edge Functions for every Nimba endpoint** — `send-sms`, `sms-webhook`, `check-balance`, `get-sendernames`, `list-messages`, `list-contacts`, `create-contact`, `send-otp`, `confirm-otp`, `verify-otp`
-- 🔑 **Two OTP flows out of the box** — Nimba's managed verifications (`send-otp` / `confirm-otp`) **and** a custom hash-and-store flow (`verify-otp`)
+- 🚀 **Edge Functions for every Nimba endpoint** — `send-sms`, `sms-webhook`, `check-balance`, `get-sendernames`, `list-messages`, `list-contacts`, `create-contact`, `send-otp`, `confirm-otp`
+- 🔑 **Phone OTP out of the box** — Nimba's managed verifications (`send-otp` / `confirm-otp`), rate limited per phone, IP and project
 - 📦 **Typed Deno client** — `NimbaSMSClient` with timeouts, Basic auth, strict array payloads, typed errors
 - 🗄️ **Audit trail in Postgres** — one row per recipient in `sms_logs`, grouped by `batch_id`, status updated by Nimba's delivery-report webhook
+- 🚪 **Caller checks** — the public anon key cannot send SMS or read contacts
 - 🔐 **Row Level Security** — users only see their own SMS history
 - 🇬🇳 **Smart phone formatting** — auto-prefixes Guinean numbers with `224`
 - 🧩 **Ready-to-fork examples** — phone OTP sign-in (HTML + JS) and order confirmation via Postgres trigger
-- 🛡️ **Webhook signature verification** — shared-secret authentication for inbound delivery reports
+- 🛡️ **Webhook signature verification** — HMAC-signed delivery reports, refused when no secret is set
 
 ---
 
@@ -49,7 +50,7 @@ supabase secrets set \
   NIMBA_ACCOUNT_SID=your_account_sid \
   NIMBA_AUTH_TOKEN=your_auth_token \
   NIMBA_DEFAULT_SENDER=YourBrand \
-  NIMBA_WEBHOOK_SECRET="$(openssl rand -hex 32)"
+  NIMBA_WEBHOOK_SECRET=webhook_secret_from_your_nimba_dashboard
 
 # 3. Push migrations
 supabase db push
@@ -58,11 +59,11 @@ supabase db push
 supabase functions deploy \
   send-sms sms-webhook check-balance \
   get-sendernames list-messages list-contacts create-contact \
-  send-otp confirm-otp verify-otp
+  send-otp confirm-otp
 
 # 5. Send a test
 curl -X POST "https://<project-ref>.supabase.co/functions/v1/send-sms" \
-  -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "to": ["224623273737", "224621000000"],
@@ -72,6 +73,28 @@ curl -X POST "https://<project-ref>.supabase.co/functions/v1/send-sms" \
 ```
 
 Detailed walkthrough → **[docs/QUICKSTART.md](docs/QUICKSTART.md)**.
+
+---
+
+## Who can call the functions
+
+Every function that uses the Nimba account identifies its caller. The public
+anon key is refused. Two callers are accepted:
+
+- your backend or a Postgres trigger, with the **service-role key**;
+- a signed-in user whose `app_metadata` contains `"nimba_sms": true`.
+
+Grant the flag from a trusted environment, only to people allowed to spend your
+SMS credit and read your contacts. Users cannot edit `app_metadata` themselves:
+
+```ts
+await admin.auth.admin.updateUserById(userId, {
+  app_metadata: { nimba_sms: true },
+});
+```
+
+`send-otp`, `confirm-otp` and `sms-webhook` stay public and carry their own
+protections. Never put the service-role key in a browser or a mobile app.
 
 ---
 
@@ -91,7 +114,7 @@ that contract exactly:
 
 ```bash
 curl -X POST "$SUPABASE_URL/functions/v1/send-sms" \
-  -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "to": ["224623273737", "224621000000"],
@@ -109,6 +132,8 @@ curl -X POST "$SUPABASE_URL/functions/v1/send-sms" \
 ```ts
 import { createClient } from "@supabase/supabase-js";
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// The signed-in user must hold the `nimba_sms` flag.
+await supabase.auth.signInWithPassword({ email, password });
 
 await supabase.functions.invoke("send-sms", {
   body: {
@@ -155,7 +180,7 @@ const { data } = await supabase
 
 ## Use cases
 
-- **📱 Phone OTP sign-in** — custom OTP flow on top of Supabase Auth → see [`examples/phone-otp-auth`](examples/phone-otp-auth) and [`docs/AUTH_OTP_GUIDE.md`](docs/AUTH_OTP_GUIDE.md)
+- **📱 Phone OTP sign-in** — managed OTP flow for Supabase Auth → see [`examples/phone-otp-auth`](examples/phone-otp-auth) and [`docs/AUTH_OTP_GUIDE.md`](docs/AUTH_OTP_GUIDE.md)
 - **🧾 Transactional notifications** — order confirmations, shipping updates, password resets → see [`examples/order-confirmation-trigger`](examples/order-confirmation-trigger)
 - **📣 Marketing broadcasts** — pass any number of recipients to `send-sms` (chunk to 50 client-side)
 - **🚨 Internal alerts** — wire `pg_net` to `send-sms` from any Postgres trigger to notify ops on critical events
@@ -168,7 +193,7 @@ const { data } = await supabase
 supabase/
 ├─ config.toml
 ├─ functions/
-│  ├─ _shared/           ← NimbaSMSClient, CORS, types
+│  ├─ _shared/           ← NimbaSMSClient, caller checks, webhook signature, CORS, types
 │  ├─ send-sms/          POST  /v1/messages
 │  ├─ sms-webhook/       ← inbound delivery reports
 │  ├─ check-balance/     GET   /v1/accounts
@@ -177,9 +202,8 @@ supabase/
 │  ├─ list-contacts/     GET   /v1/contacts
 │  ├─ create-contact/    POST  /v1/contacts
 │  ├─ send-otp/          POST  /v1/verifications              (managed OTP)
-│  ├─ confirm-otp/       PATCH /v1/verifications/{id}         (managed OTP)
-│  └─ verify-otp/        ← custom OTP flow (hash + store)
-└─ migrations/            ← sms_logs table + RLS policies
+│  └─ confirm-otp/       PATCH /v1/verifications/{id}         (managed OTP)
+└─ migrations/            ← sms_logs, otp_requests, RLS policies
 examples/
 ├─ phone-otp-auth/        ← static HTML + JS demo
 └─ order-confirmation-trigger/   ← pg_net + Postgres trigger
@@ -188,6 +212,20 @@ docs/
 ├─ API_REFERENCE.md
 └─ AUTH_OTP_GUIDE.md
 ```
+
+---
+
+## Upgrading from an earlier version
+
+This version closes serious holes and changes behaviour:
+
+1. Run `supabase db push`. It removes the policy that let browsers insert their
+   own OTP codes in `otp_codes`.
+2. Redeploy every function, then run `supabase functions delete verify-otp`.
+3. Grant `nimba_sms` to the users who call the functions from a browser.
+4. Replace the custom OTP flow with `send-otp` / `confirm-otp`. Treat phone
+   numbers validated through the old flow as unverified.
+5. Set `NIMBA_WEBHOOK_SECRET`: without it, delivery reports are refused.
 
 ---
 
@@ -209,7 +247,8 @@ Pull requests are welcome! Please:
 1. Open an issue first for non-trivial changes so we can align on scope.
 2. Keep Edge Functions free of heavy dependencies — prefer the Deno standard
    library and small `esm.sh`-hosted packages with pinned versions.
-3. Format code with `deno fmt` and run `deno check` on every file.
+3. Format code with `deno fmt` and run
+   `deno test --allow-env --allow-net --allow-read supabase/functions/tests`.
 
 ---
 

@@ -1,93 +1,90 @@
-// POST /functions/v1/send-otp
+// POST /functions/v1/send-otp   Body: { "to": "224623273737" }
 //
-// Triggers Nimba SMS's managed OTP flow by calling `POST /v1/verifications`.
-// Nimba generates the code, sends the SMS, and tracks the verification
-// server-side (TTL, attempts, status). The returned `verification_id` must
-// be passed back when calling `confirm-otp` to verify the user-typed code.
-//
-// Body:
-//   {
-//     "to": "224623273737",          // required (single phone number)
-//     "sender_name": "MyApp",        // optional, falls back to NIMBA_DEFAULT_SENDER
-//     "message": "Code: <1234>",     // optional, must contain `<1234>` placeholder
-//     "expiry_time": 5,              // optional, 5..30 minutes
-//     "attempts": 3,                 // optional, 3..10
-//     "code_length": 6,              // optional, 4..8
-//     "channel": "sms"               // optional: sms | whatsapp | email
-//   }
-//
-// Response — 201:
-//   { "verification_id": "uuid", "message_cost": 1, "url": "..." }
+// Public endpoint: only the phone number comes from the caller. Everything
+// else is read from the project secrets and every request is rate limited.
+// Response (201): { "verification_id": "uuid" }
 
+import { createClient } from "npm:@supabase/supabase-js@2.46.1";
 import { handlePreflight, jsonResponse } from "../_shared/cors.ts";
-import { NimbaSMSClient, NimbaSMSError } from "../_shared/nimba-client.ts";
+import {
+  formatGuineanNumber,
+  NimbaSMSClient,
+  NimbaSMSError,
+} from "../_shared/nimba-client.ts";
 
-interface SendOtpBody {
-  to?: string;
-  sender_name?: string;
-  message?: string;
-  expiry_time?: number;
-  attempts?: number;
-  code_length?: number;
-  channel?: "sms" | "whatsapp" | "email";
-  language?: "fr" | "en_US";
-}
+const PHONE = /^\d{10,15}$/;
+
+const limit = (name: string, fallback: number): number => {
+  const value = Number(Deno.env.get(name));
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+};
+
+const callerIp = (req: Request): string =>
+  (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() || "unknown";
+
+const sendCode = (to: string) =>
+  NimbaSMSClient.fromEnv().createVerification({
+    to,
+    message: Deno.env.get("NIMBA_OTP_MESSAGE") || undefined,
+    codeLength: limit("NIMBA_OTP_CODE_LENGTH", 6),
+    attempts: 3,
+    expiryTime: 5,
+  });
 
 Deno.serve(async (req) => {
   const preflight = handlePreflight(req);
   if (preflight) return preflight;
-
   if (req.method !== "POST") {
     return jsonResponse({ error: "Method not allowed" }, { status: 405 });
   }
 
-  let body: SendOtpBody;
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse({ error: "Invalid JSON body" }, { status: 400 });
-  }
-
-  const to = (body.to ?? "").toString().trim();
-  if (!to) {
-    return jsonResponse({ error: "`to` is required" }, { status: 400 });
-  }
-
-  let client: NimbaSMSClient;
-  try {
-    client = NimbaSMSClient.fromEnv();
-  } catch (err) {
-    return jsonResponse(
-      { error: (err as Error).message, code: "configuration_error" },
-      { status: 500 },
-    );
-  }
-
-  try {
-    const result = await client.createVerification({
-      to,
-      senderName: body.sender_name,
-      message: body.message,
-      expiryTime: body.expiry_time,
-      attempts: body.attempts,
-      codeLength: body.code_length,
-      channel: body.channel,
-      language: body.language,
+  const body = await req.json().catch(() => null);
+  const to = formatGuineanNumber(
+    typeof body?.to === "string" ? body.to : "",
+  );
+  if (!PHONE.test(to)) {
+    return jsonResponse({ error: "`to` must be a phone number" }, {
+      status: 400,
     });
-    return jsonResponse(
-      {
-        verification_id: result.verificationid,
-        message_cost: result.message_cost ?? null,
-        url: result.url ?? null,
-      },
-      { status: 201 },
-    );
+  }
+
+  const supabase = createClient(
+    Deno.env.get("SUPABASE_URL") ?? "",
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+    { auth: { persistSession: false } },
+  );
+  const { data: requestId, error } = await supabase.rpc(
+    "register_otp_request",
+    {
+      p_phone: to,
+      p_ip: callerIp(req),
+      p_phone_limit: limit("NIMBA_OTP_PHONE_LIMIT", 5),
+      p_ip_limit: limit("NIMBA_OTP_IP_LIMIT", 20),
+      p_total_limit: limit("NIMBA_OTP_TOTAL_LIMIT", 500),
+    },
+  );
+  if (error) {
+    console.error("register_otp_request failed", error.message);
+    return jsonResponse({ error: "Service unavailable" }, { status: 503 });
+  }
+  if (!requestId) {
+    return jsonResponse({ error: "Too many requests", code: "rate_limited" }, {
+      status: 429,
+    });
+  }
+
+  try {
+    const result = await sendCode(to);
+    const { error: linkError } = await supabase.from("otp_requests")
+      .update({ verification_id: result.verificationid }).eq("id", requestId);
+    if (linkError) throw new NimbaSMSError(linkError.message);
+    return jsonResponse({ verification_id: result.verificationid }, {
+      status: 201,
+    });
   } catch (err) {
-    const e = err as NimbaSMSError;
-    const status = e.status && e.status >= 400 ? e.status : 502;
-    return jsonResponse(
-      { error: e.message, code: e.code ?? "send_otp_failed", body: e.body },
-      { status },
-    );
+    console.error("send-otp failed", (err as Error).message);
+    return jsonResponse({ error: "Code not sent", code: "send_otp_failed" }, {
+      status: 502,
+    });
   }
 });
