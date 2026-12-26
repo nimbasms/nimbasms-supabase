@@ -2,8 +2,22 @@
 
 Every Edge Function in this project is exposed at
 `https://<project-ref>.supabase.co/functions/v1/<name>`. Unless noted
-otherwise, requests must carry a Supabase `Authorization: Bearer <jwt>`
-header (anon, user, or service-role).
+otherwise, requests must carry an `Authorization: Bearer <token>` header.
+
+Every function that uses the Nimba account identifies its caller. The public
+anon key is refused. Two callers are accepted:
+
+- your backend or a Postgres trigger, with the **service-role key**;
+- a signed-in user whose `app_metadata` contains `"nimba_sms": true`.
+
+Grant the flag from a trusted environment, only to people allowed to spend your
+SMS credit and read your contacts. Users cannot edit `app_metadata` themselves:
+
+```ts
+await admin.auth.admin.updateUserById(userId, {
+  app_metadata: { nimba_sms: true },
+});
+```
 
 The underlying Nimba SMS REST API uses **HTTP Basic auth** with
 `NIMBA_ACCOUNT_SID` (username) and `NIMBA_AUTH_TOKEN` (password). The Nimba
@@ -47,7 +61,8 @@ the coercion. Pass an array whenever possible to match the wire contract.
 | Status | When |
 | ------ | ---- |
 | `400`  | Invalid body — missing `to`/`message`, malformed JSON, no valid recipients, or more than 50 recipients |
-| `401`  | Missing or invalid Supabase JWT |
+| `401`  | No signed-in user (the anon key alone is refused) |
+| `403`  | The user does not hold the `nimba_sms` flag |
 | `502`  | Nimba SMS rejected the request — see `error` + `code` fields |
 | `500`  | Server is misconfigured (missing `NIMBA_ACCOUNT_SID` / `NIMBA_AUTH_TOKEN`) |
 
@@ -129,8 +144,9 @@ Creates a contact on the Nimba account. Wraps `POST /v1/contacts`.
 
 ## `POST /sms-webhook`
 
-Receives delivery reports from Nimba SMS. Authenticated via shared secret —
-NOT a Supabase JWT (configure `verify_jwt = false` in `config.toml`).
+Receives delivery reports from Nimba SMS. Authenticated with
+`NIMBA_WEBHOOK_SECRET` — NOT a Supabase JWT (`verify_jwt = false` in
+`config.toml`). `GET` answers `200` so that Nimba SMS can check the URL.
 
 **Expected payload (from Nimba)**
 
@@ -155,44 +171,47 @@ The function updates the `sms_logs` row matching `(message_id, recipient)`.
 | `failed`, `failure`, `no_credit`, `not_available` | `failed` |
 | anything else | `pending` |
 
-Accepts the secret in either the `x-nimba-signature` header or a `?secret=`
-query string (`NIMBA_WEBHOOK_SECRET`).
+**Signature** — `x-nimba-signature` must equal
+`sha256=HMAC-SHA256(secret, "<x-nimba-timestamp>.<raw body>")`, with a timestamp
+less than 5 minutes old. When no timestamp is sent, the secret itself is accepted
+in a `?secret=` query string. Answers `401` otherwise, and `500` when
+`NIMBA_WEBHOOK_SECRET` is not set.
 
 ---
 
 ## `POST /send-otp`
 
-Triggers Nimba SMS's **managed verification flow** (`POST /v1/verifications`).
-Nimba generates the code, sends the SMS, and tracks the verification
-server-side (TTL, attempts). The returned `verification_id` must be passed
-back when calling `confirm-otp`.
+Public. Triggers Nimba SMS's **managed verification flow**
+(`POST /v1/verifications`). Nimba generates the code, sends the SMS, and tracks
+the attempts. The returned `verification_id` must be passed to `confirm-otp`.
 
-**Request**
+**Request** — only the phone number is read from the caller.
 
-```jsonc
-{
-  "to":           "224623273737",       // required, single phone number
-  "sender_name":  "MyApp",              // optional → NIMBA_DEFAULT_SENDER
-  "message":      "Your code: <1234>",  // optional, must contain `<1234>`
-  "expiry_time":  5,                    // optional, 5..30 minutes
-  "attempts":     3,                    // optional, 3..10
-  "code_length":  6,                    // optional, 4..8 (default 4)
-  "channel":      "sms"                 // optional: sms | whatsapp | email
-}
+```json
+{ "to": "224623273737" }
 ```
 
 **Response — `201 Created`**
 
 ```json
-{
-  "verification_id": "5efd1356-2d84-4a3e-962f-bc4c29ce0c75",
-  "message_cost":    1,
-  "url":             "https://api.nimbasms.com/v1/verifications/..."
-}
+{ "verification_id": "5efd1356-2d84-4a3e-962f-bc4c29ce0c75" }
 ```
 
-**Errors** — `400` (validation, invalid template, insufficient balance),
-`401` (auth), `429` (rate limit), `502` (Nimba upstream error).
+**Configuration** — project secrets, all optional except the sender:
+
+| Secret | Default | Role |
+| ------ | ------- | ---- |
+| `NIMBA_DEFAULT_SENDER` | — | Sender name |
+| `NIMBA_OTP_MESSAGE` | Nimba template | Text, must contain `<1234>` |
+| `NIMBA_OTP_CODE_LENGTH` | `6` | Number of digits, 4 to 8 |
+| `NIMBA_OTP_PHONE_LIMIT` | `5` | Codes per phone and per hour |
+| `NIMBA_OTP_IP_LIMIT` | `20` | Codes per IP and per hour |
+| `NIMBA_OTP_TOTAL_LIMIT` | `500` | Codes per project and per hour |
+
+Raise the last two if many users share an IP or if you expect sign-up peaks.
+
+**Errors** — `400` (invalid phone), `429` (rate limit), `502` (code not sent),
+`503` (database unavailable).
 
 ---
 
@@ -213,37 +232,17 @@ This endpoint also accepts a string and parses it.
 **Response — `200 OK`**
 
 ```json
-{ "approved": true,  "status": "approved" }   // code correct
+{ "approved": true,  "status": "approved", "phone": "224623273737" }   // code correct
 { "approved": false, "status": "received" }   // wrong but still has attempts
 ```
+
+`phone` is the number recorded by `send-otp`, never a value sent by the caller.
 
 `status` mirrors Nimba's enum: `pending`, `sent`, `expired`, `failure`,
 `received`, `too_many_attemps`, `approved`, `read`.
 
 **Errors** — `400` (expired, attempts exhausted, malformed code),
 `404` (verification ID unknown), `429` (rate limit), `502` (upstream).
-
----
-
-## `POST /verify-otp`
-
-Pairs with the **custom OTP example** to verify a code stored in
-`public.otp_codes`. Use `confirm-otp` for the Nimba-managed flow above.
-
-**Request**
-
-```json
-{ "phone": "224623000000", "code": "123456" }
-```
-
-**Response — `200 OK`**
-
-```json
-{ "ok": true, "phone": "224623000000" }
-```
-
-**Errors** — `400` (invalid input), `401` (wrong code), `404` (no active
-code), `410` (expired), `429` (≥ 5 attempts).
 
 ---
 

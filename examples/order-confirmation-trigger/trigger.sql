@@ -18,19 +18,33 @@ create table if not exists public.orders (
   created_at      timestamptz not null default now()
 );
 
+-- Customers' phone numbers must not be readable with the public anon key.
+alter table public.orders enable row level security;
+revoke all on public.orders from anon;
+
+drop policy if exists "orders_select_own" on public.orders;
+create policy "orders_select_own"
+  on public.orders for select to authenticated
+  using (auth.uid() = user_id);
+
 -- ── Trigger function ────────────────────────────────────────────────────────
 
 create or replace function public.notify_order_created()
 returns trigger
 language plpgsql
 security definer
-set search_path = public, extensions
+set search_path = ''
 as $$
 declare
-  project_url      text := 'https://YOUR-PROJECT-REF.supabase.co';
-  service_role_key text := 'YOUR_SERVICE_ROLE_KEY';
+  project_url      text;
+  service_role_key text;
   payload          jsonb;
 begin
+  select decrypted_secret into project_url
+    from vault.decrypted_secrets where name = 'project_url';
+  select decrypted_secret into service_role_key
+    from vault.decrypted_secrets where name = 'service_role_key';
+
   payload := jsonb_build_object(
     'to',          jsonb_build_array(new.customer_phone),
     'sender_name', 'MyShop',
@@ -41,7 +55,7 @@ begin
     )
   );
 
-  perform extensions.http_post(
+  perform net.http_post(
     url     := project_url || '/functions/v1/send-sms',
     body    := payload,
     headers := jsonb_build_object(
@@ -54,6 +68,8 @@ begin
   return new;
 end;
 $$;
+
+revoke all on function public.notify_order_created() from public, anon, authenticated;
 
 -- ── Trigger ─────────────────────────────────────────────────────────────────
 

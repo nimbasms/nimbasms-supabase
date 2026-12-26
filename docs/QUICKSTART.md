@@ -28,7 +28,7 @@ supabase secrets set \
   NIMBA_ACCOUNT_SID=your_account_sid \
   NIMBA_AUTH_TOKEN=your_auth_token \
   NIMBA_DEFAULT_SENDER=YourBrand \
-  NIMBA_WEBHOOK_SECRET="$(openssl rand -hex 32)"
+  NIMBA_WEBHOOK_SECRET=webhook_secret_from_your_nimba_dashboard
 ```
 
 > `NIMBA_DEFAULT_SENDER` must match a Sender ID approved in your Nimba dashboard.
@@ -39,7 +39,7 @@ supabase secrets set \
 supabase db push
 ```
 
-This creates `public.sms_logs` and the RLS policies.
+This creates `public.sms_logs`, `public.otp_requests` and the RLS policies.
 
 ## 5. Deploy the functions
 
@@ -47,14 +47,18 @@ This creates `public.sms_logs` and the RLS policies.
 supabase functions deploy \
   send-sms sms-webhook check-balance \
   get-sendernames list-messages list-contacts create-contact \
-  send-otp confirm-otp verify-otp
+  send-otp confirm-otp
 ```
 
 ## 6. Send a test message
 
+Run this from your own machine only: the service-role key must never reach a
+browser. To call the function from your app, see
+[who can call the functions](../README.md#who-can-call-the-functions).
+
 ```bash
 curl -X POST "https://<project-ref>.supabase.co/functions/v1/send-sms" \
-  -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "to": ["224623273737"],
@@ -82,21 +86,18 @@ A row should now appear in `public.sms_logs` with `status = 'sent'`.
 In your Nimba dashboard, set the webhook URL to:
 
 ```
-https://<project-ref>.supabase.co/functions/v1/sms-webhook?secret=<NIMBA_WEBHOOK_SECRET>
+https://<project-ref>.supabase.co/functions/v1/sms-webhook
 ```
 
-or, if your dashboard supports custom headers:
-
-```
-URL:     https://<project-ref>.supabase.co/functions/v1/sms-webhook
-Header:  x-nimba-signature: <NIMBA_WEBHOOK_SECRET>
-```
+`NIMBA_WEBHOOK_SECRET` must hold the webhook secret of your Nimba account, which
+signs every report. If your account does not have one yet, set a long random
+value (`openssl rand -hex 32`) and append `?secret=<value>` to the URL.
 
 Once Nimba posts back, each recipient row of the batch flips to `delivered`
 (or `failed`) and `delivered_at` is filled.
 
 ## Next steps
 
-- **[AUTH_OTP_GUIDE.md](AUTH_OTP_GUIDE.md)** — build a custom phone OTP sign-in
+- **[AUTH_OTP_GUIDE.md](AUTH_OTP_GUIDE.md)** — build a phone OTP sign-in
 - **[API_REFERENCE.md](API_REFERENCE.md)** — endpoint and payload reference
 - **[examples/order-confirmation-trigger](../examples/order-confirmation-trigger)** — fire SMS from a Postgres trigger

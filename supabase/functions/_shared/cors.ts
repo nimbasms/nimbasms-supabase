@@ -1,8 +1,8 @@
-// Permissive CORS headers for Edge Functions invoked from browser clients.
-// Tighten `Access-Control-Allow-Origin` to your app's domain in production.
+// CORS headers for Edge Functions invoked from browser clients.
+// Set `NIMBA_ALLOWED_ORIGIN` to your app's origin in production.
 
 export const corsHeaders: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Origin": Deno.env.get("NIMBA_ALLOWED_ORIGIN") || "*",
   "Access-Control-Allow-Headers":
     "authorization, x-client-info, apikey, content-type, x-nimba-signature",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",

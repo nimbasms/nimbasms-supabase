@@ -19,7 +19,8 @@
 // To send more than 50 recipients, split your list client-side and call this
 // function multiple times.
 
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.46.1";
+import { createClient } from "npm:@supabase/supabase-js@2.46.1";
+import { requireAccess } from "../_shared/auth.ts";
 import { corsHeaders, handlePreflight, jsonResponse } from "../_shared/cors.ts";
 import {
   formatGuineanNumber,
@@ -41,6 +42,9 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") {
     return jsonResponse({ error: "Method not allowed" }, { status: 405 });
   }
+
+  const caller = await requireAccess(req);
+  if (caller instanceof Response) return caller;
 
   let body: SendSmsBody;
   try {
@@ -89,19 +93,12 @@ Deno.serve(async (req) => {
     );
   }
 
-  // ── Identify caller (best-effort; verify_jwt=true rejects bad tokens) ───
   const supabase = createClient(
     Deno.env.get("SUPABASE_URL") ?? "",
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
     { auth: { persistSession: false } },
   );
-  let userId: string | null = null;
-  const authHeader = req.headers.get("Authorization");
-  if (authHeader) {
-    const token = authHeader.replace(/^Bearer\s+/i, "");
-    const { data } = await supabase.auth.getUser(token);
-    userId = data.user?.id ?? null;
-  }
+  const { userId } = caller;
 
   // ── Call Nimba SMS ──────────────────────────────────────────────────────
   let client: NimbaSMSClient;
@@ -115,7 +112,8 @@ Deno.serve(async (req) => {
   }
 
   const batchId = crypto.randomUUID();
-  const senderForLog = senderName ?? Deno.env.get("NIMBA_DEFAULT_SENDER") ?? null;
+  const senderForLog = senderName ?? Deno.env.get("NIMBA_DEFAULT_SENDER") ??
+    null;
 
   try {
     const result = await client.sendMessage({
@@ -153,7 +151,9 @@ Deno.serve(async (req) => {
     });
   } catch (err) {
     const nimbaErr = err as NimbaSMSError;
-    const status = nimbaErr.status && nimbaErr.status >= 400 ? nimbaErr.status : 502;
+    const status = nimbaErr.status && nimbaErr.status >= 400
+      ? nimbaErr.status
+      : 502;
     // Best-effort: persist failures too so the dashboard reflects them.
     await supabase.from("sms_logs").insert(
       recipients.map((recipient) => ({
@@ -167,7 +167,11 @@ Deno.serve(async (req) => {
       })),
     );
     return jsonResponse(
-      { error: nimbaErr.message, code: nimbaErr.code ?? "send_failed", batch_id: batchId },
+      {
+        error: nimbaErr.message,
+        code: nimbaErr.code ?? "send_failed",
+        batch_id: batchId,
+      },
       { status, headers: corsHeaders },
     );
   }

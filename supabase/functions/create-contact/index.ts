@@ -9,6 +9,7 @@
 //     "groups": ["clients"]       // optional, array of group slugs/names
 //   }
 
+import { requireAccess } from "../_shared/auth.ts";
 import { handlePreflight, jsonResponse } from "../_shared/cors.ts";
 import { NimbaSMSClient, NimbaSMSError } from "../_shared/nimba-client.ts";
 
@@ -25,6 +26,9 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") {
     return jsonResponse({ error: "Method not allowed" }, { status: 405 });
   }
+
+  const caller = await requireAccess(req);
+  if (caller instanceof Response) return caller;
 
   let body: CreateContactBody;
   try {

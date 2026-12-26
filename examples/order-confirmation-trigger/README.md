@@ -27,24 +27,26 @@ This pattern works for any "fire-and-forget" notification:
 - Project secrets set (`NIMBA_ACCOUNT_SID`, `NIMBA_AUTH_TOKEN`, `NIMBA_DEFAULT_SENDER`).
 - A way to reach `send-sms` from Postgres. Two options:
   1. **`pg_net`** (used here) — built-in to Supabase, asynchronous, doesn't
-     block the transaction. Available via `extensions.http_post`.
+     block the transaction. Available via `net.http_post`.
   2. **Database Webhooks** — configured in the Supabase Studio UI, no SQL
      required. Pick this if you prefer point-and-click.
 
 ## Install
 
-Run the SQL in `trigger.sql` against your project (Studio SQL editor or
-`supabase db push`). Before running it, edit the two placeholders near the
-top:
+Store the project URL and the service-role key in
+[Supabase Vault](https://supabase.com/docs/guides/database/vault), once:
 
 ```sql
-project_url      := 'https://YOUR-PROJECT-REF.supabase.co';
-service_role_key := 'YOUR_SERVICE_ROLE_KEY';
+select vault.create_secret('https://YOUR-PROJECT-REF.supabase.co', 'project_url');
+select vault.create_secret('YOUR_SERVICE_ROLE_KEY', 'service_role_key');
 ```
 
-> **Note** — embedding the service-role key in a database function is
-> acceptable because the function lives inside Postgres and is never exposed
-> to clients. Still, restrict it via Vault if your team has shared SQL access.
+Then run `trigger.sql` in the Studio SQL editor. Do not write the key in the
+function itself: its source is readable by every database role and ends up in
+your dumps and migrations.
+
+If you installed an earlier version of this example, the key was stored in the
+function body: rotate it.
 
 ## Test
 
